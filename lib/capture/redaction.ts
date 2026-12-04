@@ -9,7 +9,7 @@
  * mutates its inputs.
  */
 
-import type { NetHeader, RedactionRules } from '@/lib/session/types';
+import type { CaptureSettings, NetHeader, RedactionRules } from '@/lib/session/types';
 
 /** Marker substituted for any redacted value. */
 export const REDACTED = '«redacted»';
@@ -32,6 +32,15 @@ export const DEFAULT_HEADER_BLOCKLIST: string[] = [
  */
 export const DEFAULT_KEY_PATTERN: RegExp =
   /token|secret|password|passwd|api[-_]?key|session|auth|credential|bearer/i;
+
+/**
+ * URL parameter names that carry credentials although they do not match the
+ * key pattern: OAuth and magic-link `code`, one-time `otp`, API `key` (as in
+ * Google Maps URLs) and signed-URL signatures such as `X-Amz-Signature`.
+ * Exact names, except `signature`, so `keyword` or `zipcode` stay readable.
+ * URL-only: in bodies, `code` and `key` are usually ordinary data.
+ */
+export const DEFAULT_URL_PARAM_PATTERN: RegExp = /^(?:code|otp|key|sig)$|signature/i;
 
 /**
  * Compile a set of extra regex source strings into predicates. Invalid patterns
@@ -68,16 +77,20 @@ export function buildKeyMatcher(rules: RedactionRules): (key: string) => boolean
     DEFAULT_KEY_PATTERN.test(key) || extra.some((re) => re.test(key));
 }
 
-/** Build a predicate for URL query-param names (default pattern + urlParamPatterns). */
+/** Build a predicate for URL query-param names (default patterns + urlParamPatterns). */
 function buildUrlMatcher(rules: RedactionRules): (name: string) => boolean {
   const extra = compilePatterns(rules.urlParamPatterns);
   return (name: string): boolean =>
-    DEFAULT_KEY_PATTERN.test(name) || extra.some((re) => re.test(name));
+    DEFAULT_KEY_PATTERN.test(name) ||
+    DEFAULT_URL_PARAM_PATTERN.test(name) ||
+    extra.some((re) => re.test(name));
 }
 
 /**
  * Return a new header array with blocklisted (and custom) header values masked.
- * Comparison is case-insensitive on the header name. Input is never mutated.
+ * Names matching the default key pattern are masked too, which covers custom
+ * credentials such as `X-Amz-Security-Token`, `X-CSRF-Token` or
+ * `X-Goog-Api-Key`. Comparison is case-insensitive. Input is never mutated.
  */
 export function redactHeaders(
   headers: NetHeader[],
@@ -88,10 +101,18 @@ export function redactHeaders(
     ...rules.headerNames.map((n) => n.toLowerCase()),
   ]);
   return headers.map((h) =>
-    blocked.has(h.name.toLowerCase())
+    blocked.has(h.name.toLowerCase()) || looksLikeSecretHeader(h.name)
       ? { name: h.name, value: REDACTED }
       : { name: h.name, value: h.value },
   );
+}
+
+/**
+ * Credential-like custom header names. CORS headers only describe policy
+ * (`Access-Control-Allow-Credentials: true`) and are kept for debugging.
+ */
+function looksLikeSecretHeader(name: string): boolean {
+  return DEFAULT_KEY_PATTERN.test(name) && !/^access-control-/i.test(name);
 }
 
 /** Recursively clone a parsed JSON value, masking values under matching keys. */
@@ -235,35 +256,72 @@ export function redactBody(
 /**
  * Redact matching query-param VALUES in a URL while preserving the rest of its
  * structure (scheme/host/path/hash/param order/encoding). Works on absolute and
- * relative URLs; a URL without a query string is returned unchanged.
+ * relative URLs. Parameters in the fragment are redacted too: OAuth implicit
+ * and magic-link redirects deliver `#access_token=…`, and hash routers carry a
+ * query after the route (`#/auth?id_token=…`). Other fragments are unchanged.
  */
 export function redactUrl(url: string, rules: RedactionRules): string {
   const matcher = buildUrlMatcher(rules);
 
   const hashIdx = url.indexOf('#');
-  const hash = hashIdx === -1 ? '' : url.slice(hashIdx);
+  const hash = hashIdx === -1 ? '' : url.slice(hashIdx + 1);
   const base = hashIdx === -1 ? url : url.slice(0, hashIdx);
 
   const qIdx = base.indexOf('?');
-  if (qIdx === -1) return url;
+  const query =
+    qIdx === -1 ? null : redactParams(base.slice(qIdx + 1), matcher);
+  const fragment = hashIdx === -1 ? null : redactFragment(hash, matcher);
+  if (!query?.changed && !fragment?.changed) return url;
 
-  const head = base.slice(0, qIdx);
-  const query = base.slice(qIdx + 1);
-  if (query.length === 0) return url;
+  const head = qIdx === -1 ? base : `${base.slice(0, qIdx)}?${query!.text}`;
+  return fragment ? `${head}#${fragment.text}` : head;
+}
 
+/** Redact `k=v&k=v` pairs under matching names; flags without `=` are kept. */
+function redactParams(
+  query: string,
+  matcher: (name: string) => boolean,
+): { text: string; changed: boolean } {
   let changed = false;
-  const parts = query.split('&').map((part) => {
-    const eq = part.indexOf('=');
-    if (eq === -1) return part; // flag param, no value to redact
-    const rawKey = part.slice(0, eq);
-    if (matcher(safeDecode(rawKey))) {
+  const text = query
+    .split('&')
+    .map((part) => {
+      const eq = part.indexOf('=');
+      if (eq === -1) return part;
+      const rawKey = part.slice(0, eq);
+      if (!matcher(safeDecode(rawKey))) return part;
       changed = true;
       return `${rawKey}=${REDACTED}`;
-    }
-    return part;
-  });
+    })
+    .join('&');
+  return changed ? { text, changed } : { text: query, changed };
+}
 
-  return changed ? `${head}?${parts.join('&')}${hash}` : url;
+/** A fragment's parameters: `#k=v&…`, or the query of a hash route `#/r?k=v`. */
+function redactFragment(
+  fragment: string,
+  matcher: (name: string) => boolean,
+): { text: string; changed: boolean } {
+  const q = fragment.indexOf('?');
+  if (q !== -1) {
+    const r = redactParams(fragment.slice(q + 1), matcher);
+    return { text: `${fragment.slice(0, q + 1)}${r.text}`, changed: r.changed };
+  }
+  if (!looksLikeForm(fragment)) return { text: fragment, changed: false };
+  return redactParams(fragment, matcher);
+}
+
+/**
+ * A page address as the recording stores it: tab URLs, navigations and SPA
+ * routes follow the same rules as captured requests, so a password-reset or
+ * magic-link token is not written into reports and issues. Respects the
+ * session's redaction switch.
+ */
+export function redactPageUrl(
+  url: string,
+  settings: Pick<CaptureSettings, 'redactionEnabled' | 'customRedaction'>,
+): string {
+  return settings.redactionEnabled && url ? redactUrl(url, settings.customRedaction) : url;
 }
 
 /** Apply the same URL rules to web/socket URLs embedded in browser diagnostics. */

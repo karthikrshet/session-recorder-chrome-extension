@@ -41,9 +41,13 @@ explicitly publish the selected report to Proofline or your Cloudflare Pages pro
 Redaction is on by default. For supported structured capture fields, the extension
 masks authorization headers, token-like JSON/form fields, sensitive URL
 parameters, and password inputs. You can add rules or disable redaction per
-session on the options page. The same URL parameter rules apply to web and
-WebSocket URLs in console messages, browser logs, arguments, sources and exception
-stacks before they are stored. Screenshots, audio, attached files and other
+session on the options page. The same URL parameter rules apply to page
+addresses (tab URLs, navigations and in-app routes), to parameters in URL
+fragments such as `#access_token=`, and to web and WebSocket URLs in console
+messages, browser logs, arguments, sources and exception stacks before they are
+stored. Sign-in codes, API keys and signed-URL signatures in URLs, and custom
+headers whose names look like credentials (for example `X-CSRF-Token`), are
+masked too. Screenshots, audio, attached files and other
 arbitrary text may still contain sensitive information. This does not scrub
 recordings or reports saved before the fix.
 

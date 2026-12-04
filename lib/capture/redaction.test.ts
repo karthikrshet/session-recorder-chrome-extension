@@ -11,6 +11,7 @@ import {
   buildKeyMatcher,
   redactBody,
   redactHeaders,
+  redactPageUrl,
   redactUrl,
   redactUrlsInText,
 } from './redaction';
@@ -353,5 +354,102 @@ describe('redactUrl', () => {
   it('matches param names after url-decoding', () => {
     const out = redactUrl('https://x.com/p?api%5Fkey=v&z=1', EMPTY_RULES);
     expect(out).toBe(`https://x.com/p?api%5Fkey=${REDACTED}&z=1`);
+  });
+});
+
+describe('credentials outside the default lists', () => {
+  it('masks custom secret headers by name', () => {
+    const out = redactHeaders(
+      [
+        { name: 'X-Amz-Security-Token', value: 'FwoGZXIvYXdzE' },
+        { name: 'X-CSRF-Token', value: 'c5f1' },
+        { name: 'X-Access-Token', value: 'at-123' },
+        { name: 'X-Goog-Api-Key', value: 'AIzaSy' },
+        { name: 'Content-Type', value: 'application/json' },
+        { name: 'X-Request-Id', value: 'req-1' },
+        { name: 'Access-Control-Allow-Credentials', value: 'true' },
+        { name: 'Access-Control-Allow-Headers', value: 'authorization, x-csrf-token' },
+      ],
+      EMPTY_RULES,
+    );
+    expect(out.map((h) => h.value)).toEqual([
+      REDACTED,
+      REDACTED,
+      REDACTED,
+      REDACTED,
+      'application/json',
+      'req-1',
+      // CORS policy headers stay readable for debugging.
+      'true',
+      'authorization, x-csrf-token',
+    ]);
+  });
+
+  it('masks tokens that OAuth and magic-link redirects put in the fragment', () => {
+    expect(
+      redactUrl(
+        'https://app.test/callback#access_token=eyJh.eyJz.sig&state=af0&expires_in=3600',
+        EMPTY_RULES,
+      ),
+    ).toBe(`https://app.test/callback#access_token=${REDACTED}&state=af0&expires_in=3600`);
+    expect(redactUrl('https://app.test/#/auth?id_token=abc&next=%2F', EMPTY_RULES)).toBe(
+      `https://app.test/#/auth?id_token=${REDACTED}&next=%2F`,
+    );
+  });
+
+  it('keeps ordinary fragments as they are', () => {
+    for (const url of [
+      'https://docs.test/guide#install',
+      'https://app.test/#/orders/42',
+      'https://app.test/page#section=2',
+    ]) {
+      expect(redactUrl(url, EMPTY_RULES)).toBe(url);
+    }
+  });
+
+  it('masks sign-in codes and URL signatures', () => {
+    expect(redactUrl('https://app.test/auth/callback?code=4%2F0Ab&state=xyz', EMPTY_RULES)).toBe(
+      `https://app.test/auth/callback?code=${REDACTED}&state=xyz`,
+    );
+    expect(
+      redactUrl(
+        'https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4&X-Amz-Signature=9f2c&X-Amz-Expires=60',
+        EMPTY_RULES,
+      ),
+    ).toBe(
+      `https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4&X-Amz-Signature=${REDACTED}&X-Amz-Expires=60`,
+    );
+    expect(redactUrl('https://maps.test/js?key=AIzaSyA&v=3', EMPTY_RULES)).toBe(
+      `https://maps.test/js?key=${REDACTED}&v=3`,
+    );
+    expect(redactUrl('https://cdn.test/x.jpg?sig=abc&w=200', EMPTY_RULES)).toBe(
+      `https://cdn.test/x.jpg?sig=${REDACTED}&w=200`,
+    );
+    // Ordinary parameters that merely contain those words stay readable.
+    const plain = 'https://shop.test/search?keyword=shoes&zipcode=10115&monkey=1';
+    expect(redactUrl(plain, EMPTY_RULES)).toBe(plain);
+  });
+});
+
+describe('redactPageUrl', () => {
+  const reset = 'https://app.test/reset-password?token=7f3a&email=a%40b.test#step=2';
+
+  it('applies URL rules to page addresses when redaction is on', () => {
+    expect(redactPageUrl(reset, { redactionEnabled: true, customRedaction: EMPTY_RULES })).toBe(
+      `https://app.test/reset-password?token=${REDACTED}&email=a%40b.test#step=2`,
+    );
+  });
+
+  it('keeps the address when the session turned redaction off', () => {
+    expect(redactPageUrl(reset, { redactionEnabled: false, customRedaction: EMPTY_RULES })).toBe(reset);
+  });
+
+  it('honours custom URL parameter rules', () => {
+    expect(
+      redactPageUrl('https://app.test/invite?invite=abc', {
+        redactionEnabled: true,
+        customRedaction: rules({ urlParamPatterns: ['^invite$'] }),
+      }),
+    ).toBe(`https://app.test/invite?invite=${REDACTED}`);
   });
 });
